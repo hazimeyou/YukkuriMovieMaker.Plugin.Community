@@ -15,6 +15,7 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal
         readonly string tempPluginsDir;
 
         private PluginCatalog? catalog;
+        private GitHubReleasesPluginSummary[] allReleases = [];
         private UpdateAvailableFilterItem? updateAvailableFilter;
 
         private PluginCatalogItem? selectedPlugin;
@@ -148,6 +149,7 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal
                 catalog = await PluginPortalDataCache.GetCatalogAsync();
 
                 var githubList = await PluginPortalDataCache.GetReleasesAsync();
+                allReleases = githubList;
 
                 var statuses = PluginUpdateChecker.CheckWithReleaseList(catalog.Plugins, githubList, out var otherSiteUpdaters);
 
@@ -301,22 +303,16 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal
                 return;
             }
 
-            var minimumVersion = SelectedPluginStatus?.LatestVersion;
             StatusMessage = Texts.FetchingLatestRelease;
+
             try
             {
-                var releases = await PluginPortalDataCache.GetReleasesAsync();
-                var latestRelease = FindLatestRelease(releases);
-                if (!PluginUpdateChecker.MeetsVersionRequirement(latestRelease, minimumVersion))
-                {
-                    releases = await PluginPortalDataCache.GetReleasesAsync(releases);
-                    latestRelease = FindLatestRelease(releases);
-                    if (!PluginUpdateChecker.MeetsVersionRequirement(latestRelease, minimumVersion))
-                    {
-                        StatusMessage = Texts.DisplayedVersionNotAvailableOnGitHub;
-                        return;
-                    }
-                }
+                var latestRelease = allReleases
+                    .Where(r => !r.Prerelease &&
+                        r.User.Equals(owner, StringComparison.OrdinalIgnoreCase) &&
+                        r.Repo.Equals(repo, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(r => r.PublishedAt)
+                    .FirstOrDefault();
                 
                 if (latestRelease is null)
                 {
@@ -364,13 +360,6 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal
             {
                 StatusMessage = string.Format(Texts.ErrorMessage, ex.Message);
             }
-
-            GitHubReleasesPluginSummary? FindLatestRelease(IEnumerable<GitHubReleasesPluginSummary> releases) =>
-                releases
-                    .Where(r => !r.Prerelease &&
-                        r.User.Equals(owner, StringComparison.OrdinalIgnoreCase) &&
-                        r.Repo.Equals(repo, StringComparison.OrdinalIgnoreCase))
-                    .MaxBy(r => r.PublishedAt);
         }
 
         private void LaunchInstaller(string path, bool isDirectory, bool cleanAfterInstall)

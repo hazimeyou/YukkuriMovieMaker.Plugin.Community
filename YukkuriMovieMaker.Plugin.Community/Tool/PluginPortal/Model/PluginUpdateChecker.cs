@@ -30,16 +30,10 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
 
             foreach (var plugin in catalog)
             {
-                var pluginUrls = new[] { plugin.Url }
-                    .Concat(plugin.Links ?? [])
-                    .Select(NormalizeUrl)
-                    .Where(url => url.Length > 0)
-                    .ToHashSet();
-
-                (string Owner, string Repo)? repository =
-                    TryParseGitHubRepository(FindGitHubRepositoryUrl(plugin), out var owner, out var repo)
-                        ? ToRepositoryKey(owner, repo)
-                        : null;
+                var pluginUrls = GetPluginUrls(plugin).Select(NormalizeUrl).ToHashSet();
+                var repository = GetRepositoryKey(FindGitHubRepositoryUrl(plugin));
+                var githubRelease = GetLatestRelease(latestReleases, repository);
+                var githubVersion = githubRelease is null ? null : ParseReleaseVersion(githubRelease);
 
                 var installed = installedUpdaters.FirstOrDefault(u =>
                     pluginUrls.Contains(NormalizeUrl(u.PluginUrl))
@@ -47,19 +41,19 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
                         && TryParseGitHubRepository(u.PluginUrl, out var updaterOwner, out var updaterRepo)
                         && ToRepositoryKey(updaterOwner, updaterRepo) == repository));
 
-                //カタログにGitHubのリンクがあっても、Updaterが外部サイトを指していればそちらで配布されている
+                //外部Updaterがダウンロードを提供するか確認し、GitHubに切り替える場合は同じ一覧のバージョンを使う
                 if (installed is not null && !TryParseGitHubRepository(installed.PluginUrl, out _, out _))
                 {
                     statuses[plugin] = new PluginUpdateStatus(
                         installed.CurrentVersion,
-                        null,
+                        githubVersion,
                         installed.PluginUrl,
-                        HasGitHubRelease: repository is { } releasedRepository && latestReleases.ContainsKey(releasedRepository));
+                        HasGitHubRelease: githubRelease is not null);
                     otherSiteUpdaters.Add((plugin, installed.Updater));
                 }
-                else if (repository is { } gitHubRepository)
+                else if (repository is not null)
                 {
-                    statuses[plugin] = new PluginUpdateStatus(installed?.CurrentVersion, GetLatestVersion(latestReleases, gitHubRepository), null);
+                    statuses[plugin] = new PluginUpdateStatus(installed?.CurrentVersion, githubVersion, null);
                 }
             }
 
@@ -67,23 +61,40 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
         }
 
         public static Task<IReadOnlyList<PluginUpdateNotice>> CheckInstalledPluginsAsync() =>
-            CheckInstalledPluginsAsync(GetInstalledUpdaters(), PluginPortalDataCache.GetReleasesAsync);
+            CheckInstalledPluginsAsync(GetInstalledUpdaters(), PluginPortalDataCache.GetReleasesAsync, PluginPortalDataCache.GetCatalogAsync);
 
         internal static async Task<IReadOnlyList<PluginUpdateNotice>> CheckInstalledPluginsAsync(
             IReadOnlyList<InstalledUpdater> installedUpdaters,
-            Func<Task<GitHubReleasesPluginSummary[]>> getReleasesAsync)
+            Func<Task<GitHubReleasesPluginSummary[]>> getReleasesAsync,
+            Func<Task<PluginCatalog>> getCatalogAsync)
         {
-            if (installedUpdaters.Count == 0)
+            var targets = installedUpdaters.Where(u => u.CurrentVersion is not null).ToArray();
+            if (targets.Length == 0)
                 return [];
 
-            var hasGitHubUpdater = installedUpdaters.Any(u => TryParseGitHubRepository(u.PluginUrl, out _, out _));
-            var latestReleases = GetLatestReleases(hasGitHubUpdater ? await GetReleasesOrEmptyAsync(getReleasesAsync) : []);
+            var catalog = targets.Any(u => GetRepositoryKey(u.PluginUrl) is null)
+                ? await GetCatalogOrEmptyAsync(getCatalogAsync)
+                : [];
+            var sources = targets.Select(installed =>
+            {
+                var directRepository = GetRepositoryKey(installed.PluginUrl);
+                var repository = directRepository ?? FindCatalogRepository(catalog, installed.PluginUrl);
+                return (installed.Updater, IsGitHubUpdater: directRepository is not null, Repository: repository);
+            }).ToArray();
 
-            var targets = installedUpdaters.Where(u => u.CurrentVersion is not null).ToArray();
-            var latestVersions = await Task.WhenAll(targets.Select(installed =>
-                TryParseGitHubRepository(installed.PluginUrl, out var owner, out var repo)
-                    ? Task.FromResult(GetLatestVersion(latestReleases, ToRepositoryKey(owner, repo)))
-                    : PluginPortalDataCache.GetLatestVersionAsync(installed.Updater)));
+            var latestReleases = GetLatestReleases(sources.Any(source => source.Repository is not null)
+                ? await GetReleasesOrEmptyAsync(getReleasesAsync)
+                : []);
+            var latestVersions = await Task.WhenAll(sources.Select(async source =>
+            {
+                var release = GetLatestRelease(latestReleases, source.Repository);
+                var githubVersion = release is null ? null : ParseReleaseVersion(release);
+                if (source.IsGitHubUpdater)
+                    return githubVersion;
+
+                var latestUpdate = await PluginPortalDataCache.GetLatestUpdateAsync(source.Updater);
+                return ResolveLatestVersion(latestUpdate, release is not null, githubVersion);
+            }));
 
             var notices = new List<PluginUpdateNotice>();
             foreach (var (installed, latestVersion) in targets.Zip(latestVersions))
@@ -92,6 +103,19 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
                     notices.Add(new PluginUpdateNotice(installed.Name, installed.PluginUrl, currentVersion, latestVersion));
             }
             return notices;
+        }
+
+        private static async Task<PluginCatalogItem[]> GetCatalogOrEmptyAsync(Func<Task<PluginCatalog>> getCatalogAsync)
+        {
+            try
+            {
+                return (await getCatalogAsync()).Plugins.ToArray();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Failed to get plugin catalog: {ex.Message}");
+                return [];
+            }
         }
 
         //GitHubの一覧を取れなくても、外部サイトで配布されているプラグインの確認は続ける
@@ -114,10 +138,22 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
                 .GroupBy(r => ToRepositoryKey(r.User, r.Repo))
                 .ToDictionary(g => g.Key, g => g.MaxBy(r => r.PublishedAt)!);
 
-        private static PluginVersion? GetLatestVersion(
+        private static GitHubReleasesPluginSummary? GetLatestRelease(
             Dictionary<(string Owner, string Repo), GitHubReleasesPluginSummary> latestReleases,
-            (string Owner, string Repo) repository) =>
-            latestReleases.TryGetValue(repository, out var release) ? ParseReleaseVersion(release) : null;
+            (string Owner, string Repo)? repository) =>
+            repository is { } key ? latestReleases.GetValueOrDefault(key) : null;
+
+        private static (string Owner, string Repo)? FindCatalogRepository(IEnumerable<PluginCatalogItem> catalog, string pluginUrl)
+        {
+            var normalizedUrl = NormalizeUrl(pluginUrl);
+            return catalog
+                .Where(plugin => GetPluginUrls(plugin).Any(url => NormalizeUrl(url) == normalizedUrl))
+                .Select(plugin => GetRepositoryKey(FindGitHubRepositoryUrl(plugin)))
+                .FirstOrDefault(repository => repository is not null);
+        }
+
+        private static (string Owner, string Repo)? GetRepositoryKey(string? url) =>
+            TryParseGitHubRepository(url, out var owner, out var repo) ? ToRepositoryKey(owner, repo) : null;
 
         private static (string Owner, string Repo) ToRepositoryKey(string owner, string repo) =>
             (owner.ToLowerInvariant(), repo.ToLowerInvariant());
@@ -190,18 +226,22 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
         {
             if (plugin is null) return null;
 
-            return new[] { plugin.Url }
-                .Concat(plugin.Links ?? [])
-                .FirstOrDefault(url => TryParseGitHubRepository(url, out _, out _));
+            return GetPluginUrls(plugin).FirstOrDefault(url => TryParseGitHubRepository(url, out _, out _));
         }
+
+        private static IEnumerable<string?> GetPluginUrls(PluginCatalogItem plugin) =>
+            new[] { plugin.Url }.Concat(plugin.Links ?? []);
 
         public static PluginUpdateStatus WithLatestUpdate(PluginUpdateStatus status, LatestUpdate? latestUpdate) =>
             status with
             {
-                LatestVersion = latestUpdate?.Version,
+                LatestVersion = ResolveLatestVersion(latestUpdate, status.HasGitHubRelease, status.LatestVersion),
                 DownloadableUpdate = latestUpdate?.DownloadableUpdate,
                 IsLatestUpdateChecked = true,
             };
+
+        private static PluginVersion? ResolveLatestVersion(LatestUpdate? latestUpdate, bool hasGitHubRelease, PluginVersion? githubVersion) =>
+            hasGitHubRelease && latestUpdate?.DownloadableUpdate is null ? githubVersion : latestUpdate?.Version;
 
         //インストール済みの外部サイトのUpdaterでダウンロードできればそれを使い、できなければGitHubのリリースで公開されているときだけGitHubから取る。
         //Updaterの確認が終わる前にGitHubから取らせないよう、確認が終わるまではGitHubのボタンを出さない
@@ -238,10 +278,6 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
             repo = repositoryName;
             return true;
         }
-
-        internal static bool MeetsVersionRequirement(GitHubReleasesPluginSummary? release, PluginVersion? minimumVersion) =>
-            minimumVersion is null
-            || (release is not null && ParseReleaseVersion(release) is { } version && version.CompareTo(minimumVersion) >= 0);
 
         private static PluginVersion? ParseReleaseVersion(GitHubReleasesPluginSummary release)
         {
