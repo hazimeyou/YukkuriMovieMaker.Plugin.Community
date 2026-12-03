@@ -239,6 +239,10 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
             return true;
         }
 
+        internal static bool MeetsVersionRequirement(GitHubReleasesPluginSummary? release, PluginVersion? minimumVersion) =>
+            minimumVersion is null
+            || (release is not null && ParseReleaseVersion(release) is { } version && version.CompareTo(minimumVersion) >= 0);
+
         private static PluginVersion? ParseReleaseVersion(GitHubReleasesPluginSummary release)
         {
             foreach (var text in new[] { release.Name, release.TagName })

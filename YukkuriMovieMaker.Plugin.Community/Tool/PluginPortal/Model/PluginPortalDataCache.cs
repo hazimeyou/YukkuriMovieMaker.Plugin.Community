@@ -20,11 +20,14 @@ namespace YukkuriMovieMaker.Plugin.Community.Tool.PluginPortal.Model
             }
         }
 
-        public static Task<GitHubReleasesPluginSummary[]> GetReleasesAsync()
+        public static Task<GitHubReleasesPluginSummary[]> GetReleasesAsync() => GetReleasesAsync(staleReleases: null);
+
+        public static Task<GitHubReleasesPluginSummary[]> GetReleasesAsync(GitHubReleasesPluginSummary[]? staleReleases)
         {
             lock (gate)
             {
-                if (releasesTask is null || releasesTask.IsFaulted || releasesTask.IsCanceled)
+                if (releasesTask is null || releasesTask.IsFaulted || releasesTask.IsCanceled
+                    || (staleReleases is not null && releasesTask.IsCompletedSuccessfully && ReferenceEquals(releasesTask.Result, staleReleases)))
                     releasesTask = GitHubReleasesPluginSummaries.GetSummariesAsync(false);
                 return releasesTask;
             }
